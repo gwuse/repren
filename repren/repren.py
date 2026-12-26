@@ -456,7 +456,11 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import datetime
+import difflib
+import fnmatch
 import importlib.metadata
+import io
 import json
 import os
 import re
@@ -467,6 +471,40 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from re import Match, Pattern
 from typing import Any, BinaryIO, Literal, NoReturn
+
+try:
+    from .encoding_utils import (
+        decode_bytes as _decode_bytes,
+    )
+    from .encoding_utils import (
+        encode_text as _encode_text,
+    )
+    from .encoding_utils import (
+        is_likely_binary_file as _is_likely_binary_file,
+    )
+except ImportError:
+    _decode_bytes = None  # type: ignore[assignment]
+    _encode_text = None  # type: ignore[assignment]
+    _is_likely_binary_file = None  # type: ignore[assignment]
+
+try:
+    from .presets import (
+        Preset as _Preset,
+    )
+    from .presets import (
+        list_all_presets as _list_all_presets,
+    )
+    from .presets import (
+        resolve_preset as _resolve_preset,
+    )
+    from .presets import (
+        save_user_preset as _save_user_preset,
+    )
+except ImportError:
+    _Preset = None  # type: ignore[assignment,misc]
+    _list_all_presets = None  # type: ignore[assignment]
+    _resolve_preset = None  # type: ignore[assignment]
+    _save_user_preset = None  # type: ignore[assignment]
 
 # override decorator is only available in Python 3.12+
 if sys.version_info >= (3, 12):
@@ -540,6 +578,21 @@ DESCRIPTION: str = "Powerful CLI string replacement and file renaming for agents
 BACKUP_SUFFIX: str = ".orig"
 TEMP_SUFFIX: str = ".repren.tmp"
 DEFAULT_EXCLUDE_PAT: str = r"^\."
+_FAST_MEM_LIMIT: int = 4 * 1024 * 1024
+_WIN_ILLEGAL_CHARS_RE = re.compile(r'[<>:"/\\|?*]+')
+
+
+def _configure_stdio() -> None:
+    """Ensure stdout/stderr can print UTF-8/CJK paths and diffs cleanly on Windows."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+            if enc not in ("utf-8", "utf8"):
+                try:
+                    reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, ValueError):
+                    pass
 
 # Hint message for help and error output.
 DOCS_HINT: str = """\
@@ -683,10 +736,22 @@ def _sort_drop_overlaps(
     log: LogFunc = no_log,
 ) -> list[PatternPair]:
     """Select and sort a set of disjoint intervals, omitting ones that overlap."""
+    if len(matches) <= 1:
+        return list(matches)
     non_overlaps: list[PatternPair] = []
     starts: list[int] = []
+    max_end = -1
     for match, replacement in matches:
-        index: int = bisect.bisect_left(starts, match.start())
+        m_start = match.start()
+        if m_start >= max_end:
+            # Fast O(1) append when match is strictly to the right of all kept matches.
+            starts.append(m_start)
+            non_overlaps.append((match, replacement))
+            m_end = match.end()
+            if m_end > max_end:
+                max_end = m_end
+            continue
+        index: int = bisect.bisect_left(starts, m_start)
         if index > 0:
             (prev_match, _) = non_overlaps[index - 1]
             if _overlap(prev_match, match):
@@ -705,8 +770,11 @@ def _sort_drop_overlaps(
                     f"'{safe_decode(next_match.group())}' of '{safe_decode(next_match.re.pattern)}' on its right"
                 )
                 continue
-        starts.insert(index, match.start())
+        starts.insert(index, m_start)
         non_overlaps.insert(index, (match, replacement))
+        m_end = match.end()
+        if m_end > max_end:
+            max_end = m_end
     return non_overlaps
 
 
@@ -742,22 +810,42 @@ def multi_replace(
     Replace all occurrences in the input given a list of patterns (regex,
     replacement), simultaneously, so that no replacement affects any other.
     """
-    matches: list[PatternPair] = []
+    global _tally
+    if len(patterns) == 1:
+        regex, replacement = patterns[0]
+        matches = [(match, replacement) for match in regex.finditer(input_bytes)]
+        if not matches:
+            if not is_path:
+                _tally.chars += len(input_bytes)
+            return input_bytes, _MatchCounts(0, 0)
+        result = _apply_replacements(input_bytes, matches)
+        count = len(matches)
+        if not is_path:
+            _tally.chars += len(input_bytes)
+            _tally.matches += count
+            _tally.valid_matches += count
+        return result, _MatchCounts(count, count)
+
+    matches_multi: list[PatternPair] = []
     for regex, replacement in patterns:
         for match in regex.finditer(input_bytes):
-            matches.append((match, replacement))
-    valid_matches: list[PatternPair] = _sort_drop_overlaps(
-        matches, source_name=source_name, log=log
-    )
-    result: bytes = _apply_replacements(input_bytes, valid_matches)
+            matches_multi.append((match, replacement))
+    if not matches_multi:
+        if not is_path:
+            _tally.chars += len(input_bytes)
+        return input_bytes, _MatchCounts(0, 0)
 
-    global _tally
+    valid_matches: list[PatternPair] = _sort_drop_overlaps(
+        matches_multi, source_name=source_name, log=log
+    )
+    result = _apply_replacements(input_bytes, valid_matches)
+
     if not is_path:
         _tally.chars += len(input_bytes)
-        _tally.matches += len(matches)
+        _tally.matches += len(matches_multi)
         _tally.valid_matches += len(valid_matches)
 
-    return result, _MatchCounts(len(matches), len(valid_matches))
+    return result, _MatchCounts(len(matches_multi), len(valid_matches))
 
 
 # --- Case handling (only used for case-preserving magic) ---
@@ -850,10 +938,37 @@ def make_parent_dirs(path: str) -> str:
     return path
 
 
-def move_file(source_path: str, dest_path: str, clobber: bool = False) -> None:
+def _is_same_file_path(p1: str, p2: str) -> bool:
+    """Return True if *p1* and *p2* refer to the same filesystem entry (case-insensitive on Windows)."""
+    if p1 == p2:
+        return True
+    if os.path.normcase(os.path.abspath(p1)) == os.path.normcase(os.path.abspath(p2)):
+        return True
+    try:
+        return os.path.exists(p1) and os.path.exists(p2) and os.path.samefile(p1, p2)
+    except OSError:
+        return False
+
+
+def _sanitize_windows_filename(name: str) -> str:
+    """Sanitize a filename (not full path) for Windows filesystem rules."""
+    cleaned = _WIN_ILLEGAL_CHARS_RE.sub("_", name)
+    cleaned = re.sub(r" {2,}", " ", cleaned).rstrip(" .")
+    return cleaned or "_"
+
+
+def move_file(source_path: str, dest_path: str, clobber: bool = False) -> str:
     """
     Move a file, adding a numeric suffix if the destination already exists.
+    Handles case-only renames on case-insensitive filesystems (e.g. Windows NTFS).
+    Returns the final destination path.
     """
+    if source_path == dest_path:
+        return dest_path
+    if _is_same_file_path(source_path, dest_path):
+        # Case-only rename on Windows/macOS: os.replace updates directory entry casing atomically.
+        os.replace(source_path, dest_path)
+        return dest_path
     if not clobber:
         trailing_num = re.compile(r"(.*)[.]\d+$")
         i = 1
@@ -863,7 +978,68 @@ def move_file(source_path: str, dest_path: str, clobber: bool = False) -> None:
                 dest_path = match.group(1)
             dest_path = f"{dest_path}.{i}"
             i += 1
+    if clobber:
+        try:
+            os.replace(source_path, dest_path)
+            return dest_path
+        except OSError:
+            pass
     shutil.move(source_path, dest_path)
+    return dest_path
+
+
+def _format_unified_diff(
+    path: str,
+    dest_path: str,
+    old_bytes: bytes,
+    new_bytes: bytes,
+    color: bool = False,
+) -> str:
+    """Build a unified diff string for previewing content changes."""
+    old_lines = safe_decode(old_bytes).splitlines(keepends=True)
+    new_lines = safe_decode(new_bytes).splitlines(keepends=True)
+    diff_lines = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"a/{path}",
+            tofile=f"b/{dest_path}",
+        )
+    )
+    if not diff_lines:
+        return ""
+    if not color:
+        return "".join(diff_lines)
+    colored: list[str] = []
+    for line in diff_lines:
+        if line.startswith("---") or line.startswith("+++"):
+            colored.append(f"\033[1m{line}\033[0m")
+        elif line.startswith("@@"):
+            colored.append(f"\033[36m{line}\033[0m")
+        elif line.startswith("+"):
+            colored.append(f"\033[32m{line}\033[0m")
+        elif line.startswith("-"):
+            colored.append(f"\033[31m{line}\033[0m")
+        else:
+            colored.append(line)
+    return "".join(colored)
+
+
+def _transform_bytes(
+    transform: TransformFunc,
+    data: bytes,
+    by_line: bool = False,
+) -> tuple[bytes, _MatchCounts]:
+    """Transform an in-memory bytes buffer, either line-by-line or at once."""
+    if not by_line:
+        return transform(data)
+    counts = _MatchCounts()
+    out_chunks: list[bytes] = []
+    for line in data.splitlines(keepends=True):
+        new_line, new_counts = transform(line)
+        counts.add(new_counts)
+        out_chunks.append(new_line)
+    return (b"".join(out_chunks) if counts.found > 0 else data), counts
 
 
 def transform_stream(
@@ -894,6 +1070,14 @@ def transform_stream(
     return counts
 
 
+def _write_atomic_temp(temp_path: str, data: bytes, perms: int) -> None:
+    """Write *data* to *temp_path* cleanly with truncation and binary flags."""
+    make_parent_dirs(temp_path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(temp_path, flags, perms), "wb") as stream_out:
+        stream_out.write(data)
+
+
 def transform_file(
     transform: TransformFunc | None,
     source_path: str,
@@ -902,6 +1086,14 @@ def transform_file(
     temp_suffix: str = TEMP_SUFFIX,
     by_line: bool = False,
     dry_run: bool = False,
+    *,
+    no_backup: bool = False,
+    encoding: str | None = None,
+    bom: bool | None = None,
+    show_diff: bool = False,
+    diff_out: list[str] | None = None,
+    diff_color: bool = False,
+    manifest_records: list[dict[str, Any]] | None = None,
 ) -> _MatchCounts:
     """
     Transform full contents of file at source_path with specified function,
@@ -911,28 +1103,98 @@ def transform_file(
     counts = _MatchCounts()
     global _tally
     changed = False
+    use_encoding = encoding is not None and encoding.lower() != "raw"
+
     if transform:
         orig_path = source_path + orig_suffix
         temp_path = dest_path + temp_suffix
-        # TODO: This will create a directory even in dry_run mode, but perhaps that's acceptable.
-        # https://github.com/jlevy/repren/issues/6
-        make_parent_dirs(temp_path)
-        perms = os.stat(source_path).st_mode & 0o777
-        with open(source_path, "rb") as stream_in:
-            with os.fdopen(os.open(temp_path, os.O_WRONLY | os.O_CREAT, perms), "wb") as stream_out:
-                counts = transform_stream(transform, stream_in, stream_out, by_line=by_line)
+        st = os.stat(source_path)
+        perms = st.st_mode & 0o777
+        st_size = st.st_size
 
-        # All the above happens in dry-run mode so we get tallies.
-        # Important: We don't modify original file until the above succeeds without exceptions.
-        if not dry_run and (dest_path != source_path or counts.found > 0):
-            move_file(source_path, orig_path, clobber=True)
-            move_file(temp_path, dest_path, clobber=False)
+        new_bytes: bytes | None = None
+        old_bytes_for_diff: bytes | None = None
+        new_bytes_for_diff: bytes | None = None
+        content_modified = False
+
+        if use_encoding and _decode_bytes is not None and _encode_text is not None:
+            with open(source_path, "rb") as f:
+                raw_bytes = f.read()
+            try:
+                text, resolved_enc, had_bom = _decode_bytes(raw_bytes, encoding or "auto")
+                utf8_bytes = text.encode("utf-8")
+                new_utf8, counts = _transform_bytes(transform, utf8_bytes, by_line=by_line)
+                target_bom = had_bom if bom is None else bom
+                new_bytes = _encode_text(new_utf8.decode("utf-8"), resolved_enc, bom=target_bom)
+            except (LookupError, UnicodeError) as e:
+                raise CLIError(f"Encoding error on '{source_path}': {e}") from e
+            content_modified = counts.found > 0 or (bom is not None and new_bytes != raw_bytes)
+            if show_diff and content_modified and diff_out is not None:
+                old_bytes_for_diff = utf8_bytes
+                new_bytes_for_diff = new_utf8
+        elif dry_run or st_size <= _FAST_MEM_LIMIT:
+            if by_line and dry_run and not show_diff:
+                with open(source_path, "rb") as stream_in:
+                    for line in stream_in:
+                        _, line_counts = transform(line)
+                        counts.add(line_counts)
+                content_modified = counts.found > 0
+            else:
+                with open(source_path, "rb") as stream_in:
+                    raw_bytes = stream_in.read()
+                new_bytes, counts = _transform_bytes(transform, raw_bytes, by_line=by_line)
+                content_modified = counts.found > 0
+                if show_diff and content_modified and diff_out is not None:
+                    old_bytes_for_diff = raw_bytes
+                    new_bytes_for_diff = new_bytes
         else:
-            # If we're in dry-run mode, or if there were no changes at all, just forget the output.
+            # Large file (> 4 MB) non-dry-run streaming path to bound memory.
+            make_parent_dirs(temp_path)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+            with open(source_path, "rb") as stream_in:
+                with os.fdopen(os.open(temp_path, flags, perms), "wb") as stream_out:
+                    counts = transform_stream(transform, stream_in, stream_out, by_line=by_line)
+            content_modified = counts.found > 0
+
+        if show_diff and content_modified and diff_out is not None and old_bytes_for_diff is not None and new_bytes_for_diff is not None:
+            diff_text = _format_unified_diff(
+                source_path, dest_path, old_bytes_for_diff, new_bytes_for_diff, color=diff_color
+            )
+            if diff_text:
+                diff_out.append(diff_text)
+
+        if not dry_run and (dest_path != source_path or content_modified):
+            if new_bytes is not None:
+                _write_atomic_temp(temp_path, new_bytes, perms)
+            backup_written: str | None = None
+            if no_backup:
+                if _is_same_file_path(source_path, dest_path):
+                    os.replace(temp_path, dest_path)
+                    if source_path != dest_path:
+                        os.replace(dest_path, dest_path)
+                    final_dest = dest_path
+                else:
+                    os.remove(source_path)
+                    final_dest = move_file(temp_path, dest_path, clobber=False)
+            else:
+                backup_written = move_file(source_path, orig_path, clobber=True)
+                final_dest = move_file(temp_path, dest_path, clobber=False)
+            if manifest_records is not None:
+                manifest_records.append(
+                    {
+                        "source": source_path,
+                        "dest": final_dest,
+                        "backup": backup_written,
+                        "content_changed": content_modified,
+                        "renamed": final_dest != source_path,
+                    }
+                )
+        elif not dry_run and new_bytes is None and os.path.exists(temp_path):
+            # Large-file stream with zero changes and no rename: drop unused temp file.
             os.remove(temp_path)
 
         _tally.files += 1
-        if counts.found > 0:
+        if content_modified:
             _tally.files_rewritten += 1
             changed = True
         if dest_path != source_path:
@@ -941,14 +1203,69 @@ def transform_file(
     elif dest_path != source_path:
         if not dry_run:
             make_parent_dirs(dest_path)
-            move_file(source_path, dest_path, clobber=False)
+            final_dest = move_file(source_path, dest_path, clobber=False)
+            if manifest_records is not None:
+                manifest_records.append(
+                    {
+                        "source": source_path,
+                        "dest": final_dest,
+                        "backup": None,
+                        "content_changed": False,
+                        "renamed": True,
+                    }
+                )
         _tally.files += 1
         _tally.renames += 1
         changed = True
+    else:
+        _tally.files += 1
     if changed:
         _tally.files_changed += 1
 
     return counts
+
+
+def _apply_rename_patterns(
+    path: str,
+    patterns: list[PatternType],
+    *,
+    names_only: bool = False,
+    seq_token: str | None = None,
+    sanitize_windows: bool = False,
+    log: LogFunc = no_log,
+) -> str:
+    """Compute renamed path for *path* with Windows separator & drive-letter safety."""
+    if names_only:
+        parent, name = os.path.split(path)
+        name_bytes = name.encode("utf-8")
+        new_name = multi_replace(name_bytes, patterns, is_path=True, log=log)[0].decode("utf-8")
+        if seq_token is not None:
+            new_name = new_name.replace("{n}", seq_token).replace("{i}", seq_token)
+        if sanitize_windows:
+            new_name = _sanitize_windows_filename(new_name)
+        return os.path.join(parent, new_name) if parent else new_name
+
+    drive, rest = os.path.splitdrive(path)
+    rest_bytes = rest.encode("utf-8")
+    dest_rest_bytes, _ = multi_replace(rest_bytes, patterns, is_path=True, log=log)
+    if dest_rest_bytes == rest_bytes and os.sep == "\\" and b"\\" in rest_bytes:
+        # Allow POSIX-style slash patterns (e.g. old_dir/file -> new_dir/file) on Windows.
+        posix_bytes = rest.replace("\\", "/").encode("utf-8")
+        alt_bytes, _ = multi_replace(posix_bytes, patterns, is_path=True, log=log)
+        if alt_bytes != posix_bytes:
+            dest_rest = alt_bytes.decode("utf-8").replace("/", "\\")
+        else:
+            dest_rest = rest
+    else:
+        dest_rest = dest_rest_bytes.decode("utf-8")
+
+    if seq_token is not None:
+        dest_rest = dest_rest.replace("{n}", seq_token).replace("{i}", seq_token)
+    if sanitize_windows:
+        parent, name = os.path.split(dest_rest)
+        clean_name = _sanitize_windows_filename(name)
+        dest_rest = os.path.join(parent, clean_name) if parent else clean_name
+    return drive + dest_rest
 
 
 def rewrite_file(
@@ -960,23 +1277,51 @@ def rewrite_file(
     by_line: bool = False,
     dry_run: bool = False,
     log: LogFunc = no_log,
+    *,
+    no_backup: bool = False,
+    encoding: str | None = None,
+    bom: bool | None = None,
+    names_only: bool = False,
+    seq_token: str | None = None,
+    sanitize_windows: bool = False,
+    show_diff: bool = False,
+    diff_out: list[str] | None = None,
+    diff_color: bool = False,
+    manifest_records: list[dict[str, Any]] | None = None,
 ) -> None:
     """
     Rewrite and/or rename the given file, making simultaneous changes according to the
     given list of patterns.
     """
-    # Convert path to bytes for pattern matching, then back to str for filesystem ops.
-    path_bytes = path.encode("utf-8")
-    dest_path_bytes = (
-        multi_replace(path_bytes, patterns, is_path=True, log=log)[0] if do_renames else path_bytes
-    )
-    dest_path = dest_path_bytes.decode("utf-8")
+    if do_renames:
+        dest_path = _apply_rename_patterns(
+            path,
+            patterns,
+            names_only=names_only,
+            seq_token=seq_token,
+            sanitize_windows=sanitize_windows,
+            log=log,
+        )
+    else:
+        dest_path = path
 
     transform = None
     if do_contents:
         transform = lambda contents: multi_replace(contents, patterns, source_name=path, log=log)
     counts = transform_file(
-        transform, path, dest_path, orig_suffix=backup_suffix, by_line=by_line, dry_run=dry_run
+        transform,
+        path,
+        dest_path,
+        orig_suffix=backup_suffix,
+        by_line=by_line,
+        dry_run=dry_run,
+        no_backup=no_backup,
+        encoding=encoding,
+        bom=bom,
+        show_diff=show_diff,
+        diff_out=diff_out,
+        diff_color=diff_color,
+        manifest_records=manifest_records,
     )
     if counts.found > 0:
         log(f"- modify: {path}: {counts.found} matches")
@@ -984,11 +1329,43 @@ def rewrite_file(
         log(f"- rename: {path} -> {dest_path}")
 
 
+def _matches_walk_filters(
+    filename: str,
+    full_path: str,
+    include_re: Pattern[str],
+    exclude_re: Pattern[str],
+    ext_set: frozenset[str] | None,
+    include_glob: str | None,
+    exclude_glob: str | None,
+) -> bool:
+    """Check regex, extension, and glob filters for a candidate file."""
+    if not include_re.match(filename) or exclude_re.match(filename):
+        return False
+    if ext_set is not None:
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in ext_set:
+            return False
+    if include_glob is not None and not fnmatch.fnmatch(filename, include_glob):
+        return False
+    if exclude_glob is not None and (
+        fnmatch.fnmatch(filename, exclude_glob)
+        or fnmatch.fnmatch(full_path.replace("\\", "/"), exclude_glob)
+    ):
+        return False
+    return True
+
+
 def walk_files(
     paths: list[str],
     include_pat: str = ".*",
     exclude_pat: str = DEFAULT_EXCLUDE_PAT,
     backup_suffix: str = BACKUP_SUFFIX,
+    *,
+    extensions: list[str] | None = None,
+    include_glob: str | None = None,
+    exclude_glob: str | None = None,
+    skip_binary: bool = False,
+    stats: dict[str, int] | None = None,
 ) -> tuple[list[str], int]:
     """
     Walk the given paths and return files matching include/exclude patterns.
@@ -998,28 +1375,54 @@ def walk_files(
     """
     include_re = re.compile(include_pat)
     exclude_re = re.compile(exclude_pat)
+    ext_set: frozenset[str] | None = None
+    if extensions:
+        ext_set = frozenset(
+            (e if e.startswith(".") else f".{e}").lower()
+            for e in extensions
+            if e.strip()
+        )
     out: list[str] = []
+    seen_norm: set[str] = set()
     skipped_backup_count = 0
+    skipped_binary_count = 0
+
+    def _maybe_add(candidate: str, fname: str) -> None:
+        nonlocal skipped_backup_count, skipped_binary_count
+        if fname.endswith(backup_suffix) or fname.endswith(TEMP_SUFFIX):
+            skipped_backup_count += 1
+            return
+        if not _matches_walk_filters(
+            fname, candidate, include_re, exclude_re, ext_set, include_glob, exclude_glob
+        ):
+            return
+        norm = os.path.normcase(os.path.abspath(candidate))
+        if norm in seen_norm:
+            return
+        seen_norm.add(norm)
+        if skip_binary and _is_likely_binary_file is not None and _is_likely_binary_file(candidate):
+            skipped_binary_count += 1
+            return
+        out.append(candidate)
 
     for path in paths:
         if os.path.isfile(path):
-            f = os.path.basename(path)
-            # Also filter explicit file paths that are backup files
-            if path.endswith(backup_suffix) or path.endswith(TEMP_SUFFIX):
-                skipped_backup_count += 1
-            elif include_re.match(f) and not exclude_re.match(f):
-                out.append(path)
+            _maybe_add(path, os.path.basename(path))
         else:
             for root, dirs, files in os.walk(path):
-                # Filter directories based on include and exclude patterns
-                dirs[:] = [d for d in dirs if not exclude_re.match(d)]
+                # Filter directories based on exclude pattern and optional exclude_glob
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if not exclude_re.match(d)
+                    and (exclude_glob is None or not fnmatch.fnmatch(d, exclude_glob))
+                ]
                 for f in files:
-                    if f.endswith(backup_suffix) or f.endswith(TEMP_SUFFIX):
-                        skipped_backup_count += 1
-                    elif include_re.match(f) and not exclude_re.match(f):
-                        out.append(os.path.join(root, f))
+                    _maybe_add(os.path.join(root, f), f)
 
     out.sort()  # Ensure deterministic order of file processing.
+    if stats is not None:
+        stats["skipped_binary"] = skipped_binary_count
     return out, skipped_backup_count
 
 
@@ -1034,25 +1437,52 @@ def rewrite_files(
     by_line: bool = False,
     dry_run: bool = False,
     log: LogFunc = no_log,
+    *,
+    extensions: list[str] | None = None,
+    include_glob: str | None = None,
+    exclude_glob: str | None = None,
+    skip_binary: bool = False,
+    no_backup: bool = False,
+    encoding: str | None = None,
+    bom: bool | None = None,
+    names_only: bool = False,
+    seq: bool = False,
+    seq_start: int = 1,
+    seq_pad: int = 3,
+    sanitize_windows: bool = False,
+    show_diff: bool = False,
+    diff_out: list[str] | None = None,
+    diff_color: bool = False,
+    manifest_records: list[dict[str, Any]] | None = None,
 ) -> None:
     """
     Walk the given `root_paths`, rewriting and/or renaming files making simultaneous
     changes according to the given list of patterns. Set `log` if you wish to log info
     in `dry_run` mode.
     """
+    walk_stats: dict[str, int] = {}
     paths, skipped_backup_count = walk_files(
         root_paths,
         include_pat=include_pat,
         exclude_pat=exclude_pat,
         backup_suffix=backup_suffix,
+        extensions=extensions,
+        include_glob=include_glob,
+        exclude_glob=exclude_glob,
+        skip_binary=skip_binary,
+        stats=walk_stats,
     )
     if skipped_backup_count > 0:
         log(
             f"Skipped {skipped_backup_count} file(s) ending in '{backup_suffix}' "
             "(backup files are never processed)"
         )
+    skipped_binary = walk_stats.get("skipped_binary", 0)
+    if skipped_binary > 0:
+        log(f"Skipped {skipped_binary} binary file(s) (--skip-binary)")
     log(f"Found {len(paths)} files in: {', '.join(root_paths)}")
-    for path in paths:
+    for idx, path in enumerate(paths):
+        seq_token = f"{seq_start + idx:0{seq_pad}d}" if seq else None
         rewrite_file(
             path,
             patterns,
@@ -1062,6 +1492,16 @@ def rewrite_files(
             by_line=by_line,
             dry_run=dry_run,
             log=log,
+            no_backup=no_backup,
+            encoding=encoding,
+            bom=bom,
+            names_only=names_only,
+            seq_token=seq_token,
+            sanitize_windows=sanitize_windows,
+            show_diff=show_diff,
+            diff_out=diff_out,
+            diff_color=diff_color,
+            manifest_records=manifest_records,
         )
 
 
@@ -1139,10 +1579,8 @@ def undo_backups(
         # Strip the backup suffix to get the original path
         original_path = backup_path[: -len(backup_suffix)]
 
-        # Apply patterns to predict the renamed path
-        original_path_bytes = original_path.encode("utf-8")
-        predicted_path_bytes, _ = multi_replace(original_path_bytes, patterns, is_path=True)
-        predicted_path = predicted_path_bytes.decode("utf-8")
+        # Apply patterns to predict the renamed path (with Windows separator compatibility)
+        predicted_path = _apply_rename_patterns(original_path, patterns)
 
         # Determine which file should exist (original or renamed)
         if predicted_path == original_path:
@@ -1168,16 +1606,116 @@ def undo_backups(
 
         # Perform the undo
         if not dry_run:
-            # Move backup to original location
-            shutil.move(backup_path, original_path)
-            # Remove the renamed file if it's different from original
-            if predicted_path != original_path and os.path.exists(predicted_path):
-                os.remove(predicted_path)
+            if predicted_path != original_path and _is_same_file_path(
+                predicted_path, original_path
+            ):
+                # Case-only rename on Windows/macOS: replace atomically and restore exact casing
+                # without deleting the newly restored file.
+                os.replace(backup_path, original_path)
+                os.replace(original_path, original_path)
+            else:
+                # Move backup to original location
+                shutil.move(backup_path, original_path)
+                # Remove the renamed file if it's different from original
+                if predicted_path != original_path and os.path.exists(predicted_path):
+                    os.remove(predicted_path)
             log(f"- restore: {backup_path} -> {original_path}")
         else:
             log(f"- restore (dry-run): {backup_path} -> {original_path}")
 
         restored += 1
+
+    return restored, skipped
+
+
+def save_manifest(manifest_path: str, records: list[dict[str, Any]]) -> None:
+    """Write an atomic JSON undo manifest recording executed file operations."""
+    payload = {
+        "version": 1,
+        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "operations": records,
+    }
+    make_parent_dirs(manifest_path)
+    tmp_path = manifest_path + TEMP_SUFFIX
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp_path, manifest_path)
+
+
+def undo_from_manifest(
+    manifest_path: str,
+    *,
+    dry_run: bool = False,
+    log: LogFunc = no_log,
+) -> tuple[int, int]:
+    """Restore original files and names using a manifest created by ``--save-manifest``.
+
+    Operations are replayed in reverse order so sequential/colliding renames undo safely.
+    Returns ``(restored_count, skipped_count)``.
+    """
+    if not os.path.isfile(manifest_path):
+        raise CLIError(f"Manifest file not found: {manifest_path}")
+    try:
+        with open(manifest_path, encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, ValueError) as e:
+        raise CLIError(f"Invalid manifest file '{manifest_path}': {e}") from e
+
+    ops = payload.get("operations") if isinstance(payload, dict) else None
+    if not isinstance(ops, list):
+        raise CLIError(f"Invalid manifest format in '{manifest_path}': missing 'operations'")
+
+    restored = 0
+    skipped = 0
+    for op in reversed(ops):
+        if not isinstance(op, dict):
+            skipped += 1
+            continue
+        source = op.get("source")
+        dest = op.get("dest")
+        backup = op.get("backup")
+        if not isinstance(source, str) or not isinstance(dest, str):
+            skipped += 1
+            continue
+
+        if isinstance(backup, str) and backup:
+            if not os.path.exists(backup):
+                log(f"- skip: backup '{backup}' not found")
+                skipped += 1
+                continue
+            if not dry_run:
+                make_parent_dirs(source)
+                if dest != source and _is_same_file_path(dest, source):
+                    os.replace(backup, source)
+                    os.replace(source, source)
+                else:
+                    os.replace(backup, source)
+                    if dest != source and os.path.exists(dest):
+                        os.remove(dest)
+                log(f"- restore: {backup} -> {source}")
+            else:
+                log(f"- restore (dry-run): {backup} -> {source}")
+            restored += 1
+        elif dest != source:
+            if not os.path.exists(dest):
+                log(f"- skip: renamed file '{dest}' not found")
+                skipped += 1
+                continue
+            if os.path.exists(source) and not _is_same_file_path(dest, source):
+                log(f"- skip: destination '{source}' already exists")
+                skipped += 1
+                continue
+            if not dry_run:
+                make_parent_dirs(source)
+                os.replace(dest, source)
+                log(f"- restore: {dest} -> {source}")
+            else:
+                log(f"- restore (dry-run): {dest} -> {source}")
+            restored += 1
+        else:
+            log(f"- skip: '{source}' has no backup (modified with --no-backup)")
+            skipped += 1
 
     return restored, skipped
 
@@ -1226,14 +1764,16 @@ def parse_patterns(
     preserve_case: bool = False,
 ) -> list[PatternType]:
     patterns: list[PatternType] = []
+    # Strip UTF-8 BOM commonly added by Windows editors (Notepad/PowerShell).
+    patterns_str = patterns_str.lstrip("\ufeff")
     flags = (re.IGNORECASE if insensitive else 0) | (re.DOTALL if dotall else 0)
     for line in patterns_str.splitlines():
         bits = None
         try:
             bits = line.split("\t")
-            if line.strip().startswith("#"):
+            if line.lstrip().startswith("#"):
                 continue
-            elif line.strip() and len(bits) == 2:
+            elif len(bits) == 2 and bits[0]:
                 (regex, replacement) = bits
                 if literal:
                     regex = re.escape(regex)
@@ -1262,6 +1802,8 @@ def parse_patterns(
 
 def _run_cli() -> None:
     """Main CLI logic, separated for cleaner error handling."""
+    global _tally
+    _tally = _Tally()
     width = _get_terminal_width()
 
     # Custom ArgumentParser that includes hint in error messages
@@ -1352,6 +1894,135 @@ def _run_cli() -> None:
         help="file or directory name regex to exclude (default: paths starting with '.')",
         dest="exclude_pat",
         default=DEFAULT_EXCLUDE_PAT,
+    )
+    parser.add_argument(
+        "-e",
+        "--ext",
+        help="comma-separated file extensions to include (e.g. md,txt,srt)",
+        dest="ext",
+        default=None,
+    )
+    parser.add_argument(
+        "-g",
+        "--glob",
+        help="filename glob pattern to include (e.g. '*.md')",
+        dest="include_glob",
+        default=None,
+    )
+    parser.add_argument(
+        "--exclude-glob",
+        help="file or directory glob pattern to exclude (e.g. '*node_modules*')",
+        dest="exclude_glob",
+        default=None,
+    )
+    parser.add_argument(
+        "--skip-binary",
+        help="automatically skip binary files (images, audio, video, archives, NUL-byte files)",
+        dest="skip_binary",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--encoding",
+        help="text encoding mode: 'raw' (default bytes), 'auto' (UTF-8/BOM/GB18030/Shift-JIS), or codec name",
+        dest="encoding",
+        default=None,
+    )
+    parser.add_argument(
+        "--bom",
+        help="write UTF-8 BOM when used with --encoding",
+        dest="bom",
+        action="store_true",
+        default=None,
+    )
+    parser.add_argument(
+        "--no-bom",
+        help="strip UTF-8 BOM when used with --encoding",
+        dest="bom",
+        action="store_false",
+    )
+    parser.add_argument(
+        "--diff",
+        help="show unified diff preview for modified file contents",
+        dest="show_diff",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--names-only",
+        help="with --renames/--full: rename only file basenames, preserving directory tree",
+        dest="names_only",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--seq",
+        help="replace {n} or {i} in renamed paths with a sequential file number",
+        dest="seq",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--seq-start",
+        help="starting number for --seq (default: 1)",
+        dest="seq_start",
+        type=int,
+        default=1,
+    )
+    parser.add_argument(
+        "--seq-pad",
+        help="zero-padding width for --seq (default: 3)",
+        dest="seq_pad",
+        type=int,
+        default=3,
+    )
+    parser.add_argument(
+        "--sanitize-windows",
+        help="sanitize illegal Windows filename characters in renamed targets",
+        dest="sanitize_windows",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--no-backup",
+        help="replace files atomically without creating .orig backup files",
+        dest="no_backup",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--save-manifest",
+        help="write JSON undo manifest to PATH for safe rollback (supports --seq and collisions)",
+        dest="save_manifest",
+        default=None,
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--undo-manifest",
+        help="restore files and names from a JSON undo manifest created by --save-manifest",
+        dest="undo_manifest",
+        default=None,
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--preset",
+        help="use a named built-in or user preset (see --list-presets)",
+        dest="preset",
+        default=None,
+    )
+    parser.add_argument(
+        "--list-presets",
+        help="list built-in and saved user presets and exit",
+        dest="list_presets",
+        action="store_true",
+    )
+    parser.add_argument(
+        "--save-preset",
+        help="save current pattern(s) as a named user preset",
+        dest="save_preset",
+        default=None,
+        metavar="NAME",
+    )
+    parser.add_argument(
+        "--preset-file",
+        help="path to user presets JSON file (default: %%APPDATA%%/repren/presets.json or ~/.config/repren/presets.json)",
+        dest="preset_file",
+        default=None,
+        metavar="PATH",
     )
     parser.add_argument(
         "--at-once",
@@ -1555,6 +2226,57 @@ def _run_cli() -> None:
     # Validate backup suffix
     if not options.backup_suffix.startswith("."):
         parser.error("--backup-suffix must start with '.'")
+    if options.seq_pad < 0:
+        parser.error("--seq-pad must be >= 0")
+
+    extensions = (
+        [e.strip() for e in options.ext.split(",") if e.strip()] if options.ext else None
+    )
+
+    # Handle --list-presets (standalone)
+    if options.list_presets:
+        if _list_all_presets is None:
+            _fail("presets module is unavailable in standalone mode", None)
+        rows = _list_all_presets(options.preset_file)
+        if json_mode:
+            _output_json(
+                {
+                    "operation": "list_presets",
+                    "presets": [
+                        {"name": name, "source": src, "description": desc}
+                        for name, src, desc in rows
+                    ],
+                }
+            )
+        else:
+            for name, src, desc in rows:
+                print(f"{name:22s} [{src:7s}] {desc}")
+        return
+
+    # Handle --undo-manifest (standalone)
+    if options.undo_manifest:
+        if options.pat_file or options.from_pat or options.to_pat or options.preset:
+            parser.error("--undo-manifest cannot be used with --patterns, --from/--to, or --preset")
+        if options.dry_run:
+            log("Dry run: No files will be changed")
+        restored, skipped = undo_from_manifest(
+            options.undo_manifest,
+            dry_run=options.dry_run,
+            log=log,
+        )
+        if json_mode:
+            _output_json(
+                {
+                    "operation": "undo_manifest",
+                    "dry_run": options.dry_run,
+                    "restored": restored,
+                    "skipped": skipped,
+                }
+            )
+        else:
+            action_word = "Would restore" if options.dry_run else "Restored"
+            log(f"{action_word} {restored} file(s), skipped {skipped} with warnings")
+        return
 
     if options.walk_only:
         paths, skipped_backup_count = walk_files(
@@ -1562,6 +2284,10 @@ def _run_cli() -> None:
             include_pat=options.include_pat,
             exclude_pat=options.exclude_pat,
             backup_suffix=options.backup_suffix,
+            extensions=extensions,
+            include_glob=options.include_glob,
+            exclude_glob=options.exclude_glob,
+            skip_binary=options.skip_binary,
         )
         if json_mode:
             _output_json(
@@ -1585,8 +2311,8 @@ def _run_cli() -> None:
 
     # Handle --clean-backups mode (standalone, no patterns needed)
     if options.clean_backups:
-        if options.pat_file or options.from_pat or options.to_pat:
-            parser.error("--clean-backups cannot be used with --patterns or --from/--to")
+        if options.pat_file or options.from_pat or options.to_pat or options.preset:
+            parser.error("--clean-backups cannot be used with --patterns, --from/--to, or --preset")
         if len(options.root_paths) == 0:
             parser.error("--clean-backups requires paths to process")
         if options.dry_run:
@@ -1614,21 +2340,67 @@ def _run_cli() -> None:
 
     # log("Settings: %s" % options)
 
-    if options.pat_file:
+    if options.preset:
+        if options.pat_file or options.from_pat is not None or options.to_pat is not None:
+            parser.error("cannot use --preset together with --patterns or --from/--to")
+        if _resolve_preset is None:
+            _fail("presets module is unavailable in standalone mode", None)
+        preset_obj = _resolve_preset(options.preset, options.preset_file)
+        if preset_obj is None:
+            _fail(f"unknown preset '{options.preset}' (run --list-presets to inspect)", None)
+        pat_str = preset_obj.to_patterns_str()
+        if preset_obj.literal:
+            options.literal = True
+        if preset_obj.at_once:
+            options.at_once = True
+        if preset_obj.names_only:
+            options.names_only = True
+        if preset_obj.renames_only:
+            options.do_renames = True
+            options.do_contents = False
+    elif options.pat_file:
         if options.from_pat or options.to_pat:
             parser.error("cannot use both --patterns and --from/--to")
+        with open(options.pat_file, "rb") as f:
+            pat_str = f.read().decode("utf-8-sig")
     elif options.from_pat is None or options.to_pat is None:
-        parser.error("must specify --patterns or both --from and --to")
+        parser.error("must specify --patterns, --preset, or both --from and --to")
+    else:
+        pat_str = f"{options.from_pat}\t{options.to_pat}"
+
     if options.insensitive and options.preserve_case:
         parser.error("cannot use --insensitive and --preserve-case at once")
 
+    if options.save_preset:
+        if _save_user_preset is None or _Preset is None:
+            _fail("presets module is unavailable in standalone mode", None)
+        pairs: list[tuple[str, str]] = []
+        for line in pat_str.lstrip("\ufeff").splitlines():
+            if not line.strip() or line.strip().startswith("#"):
+                continue
+            bits = line.split("\t")
+            if len(bits) == 2:
+                pairs.append((bits[0], bits[1]))
+        if not pairs:
+            _fail("no valid patterns to save into preset", None)
+        saved_path = _save_user_preset(
+            _Preset(
+                name=options.save_preset,
+                description=f"User preset ({len(pairs)} pattern(s))",
+                patterns=pairs,
+                literal=options.literal,
+                at_once=options.at_once,
+                names_only=options.names_only,
+                renames_only=not options.do_contents,
+            ),
+            options.preset_file,
+        )
+        log(f"Saved preset '{options.save_preset}' to {saved_path}")
+        if not options.root_paths and not options.parse_only:
+            return
+
     by_line = not options.at_once
 
-    if options.pat_file:
-        with open(options.pat_file, "rb") as f:
-            pat_str = f.read().decode("utf-8")
-    else:
-        pat_str = f"{options.from_pat}\t{options.to_pat}"
     patterns = parse_patterns(
         pat_str,
         literal=options.literal,
@@ -1689,6 +2461,10 @@ def _run_cli() -> None:
 
     # Process files.
     if len(options.root_paths) > 0:
+        diff_chunks: list[str] | None = [] if options.show_diff else None
+        manifest_records: list[dict[str, Any]] | None = (
+            [] if (options.save_manifest and not options.dry_run) else None
+        )
         rewrite_files(
             options.root_paths,
             patterns,
@@ -1700,23 +2476,47 @@ def _run_cli() -> None:
             by_line=by_line,
             dry_run=options.dry_run,
             log=log,
+            extensions=extensions,
+            include_glob=options.include_glob,
+            exclude_glob=options.exclude_glob,
+            skip_binary=options.skip_binary,
+            no_backup=options.no_backup,
+            encoding=options.encoding,
+            bom=options.bom,
+            names_only=options.names_only,
+            seq=options.seq,
+            seq_start=options.seq_start,
+            seq_pad=options.seq_pad,
+            sanitize_windows=options.sanitize_windows,
+            show_diff=options.show_diff,
+            diff_out=diff_chunks,
+            diff_color=sys.stdout.isatty() and not json_mode,
+            manifest_records=manifest_records,
         )
 
+        if manifest_records is not None and options.save_manifest:
+            save_manifest(options.save_manifest, manifest_records)
+            log(f"Saved undo manifest ({len(manifest_records)} operation(s)) to {options.save_manifest}")
+
+        if diff_chunks and not json_mode and not options.quiet:
+            print("".join(diff_chunks), end="")
+
         if json_mode:
-            _output_json(
-                {
-                    "operation": "replace",
-                    "dry_run": options.dry_run,
-                    "patterns_count": len(patterns),
-                    "files_found": _tally.files,
-                    "chars_read": _tally.chars,
-                    "matches_found": _tally.matches,
-                    "matches_applied": _tally.valid_matches,
-                    "files_changed": _tally.files_changed,
-                    "files_rewritten": _tally.files_rewritten,
-                    "files_renamed": _tally.renames,
-                }
-            )
+            payload: dict[str, Any] = {
+                "operation": "replace",
+                "dry_run": options.dry_run,
+                "patterns_count": len(patterns),
+                "files_found": _tally.files,
+                "chars_read": _tally.chars,
+                "matches_found": _tally.matches,
+                "matches_applied": _tally.valid_matches,
+                "files_changed": _tally.files_changed,
+                "files_rewritten": _tally.files_rewritten,
+                "files_renamed": _tally.renames,
+            }
+            if diff_chunks is not None:
+                payload["diff"] = "".join(diff_chunks)
+            _output_json(payload)
         else:
             log(
                 f"Read {_tally.files} files ({_tally.chars} chars), found {_tally.valid_matches} matches "
@@ -1745,6 +2545,7 @@ def _run_cli() -> None:
 
 def main() -> None:
     """CLI entrypoint with centralized error handling."""
+    _configure_stdio()
     # Behave like a standard Unix filter: if a downstream reader closes the pipe early
     # (e.g. `repren --skill | head`), die quietly on SIGPIPE instead of printing a
     # BrokenPipeError traceback. SIGPIPE only exists on POSIX (guard for Windows), and

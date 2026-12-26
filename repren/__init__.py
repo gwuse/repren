@@ -5,6 +5,7 @@ from .repren import (
     multi_replace,
     rewrite_file,
     rewrite_files,
+    undo_from_manifest,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "multi_replace",
     "rewrite_file",
     "rewrite_files",
+    "undo_from_manifest",
 ]
